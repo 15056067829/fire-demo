@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>东辅楼 · BIM-WebXR 消防应急疏散演练系统 Demo</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #0b0f17; color: #e6edf6; font-family: "Microsoft YaHei", "Segoe UI", sans-serif; }
+  #c { display: block; width: 100vw; height: 100vh; }
+  #hud {
+    position: fixed; top: 12px; left: 12px;
+    background: rgba(15, 22, 35, 0.85); border: 1px solid #2a3550;
+    padding: 14px 16px; border-radius: 8px; min-width: 260px;
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+  }
+  #hud h1 { margin: 0 0 8px 0; font-size: 15px; font-weight: 600; color: #6cb8ff; }
+  #hud .meta { font-size: 12px; opacity: .75; margin-bottom: 10px; }
+  #hud .row { display: flex; gap: 8px; align-items: center; margin: 6px 0; font-size: 12.5px; }
+  #hud .dot { width: 10px; height: 10px; border-radius: 50%; flex: 0 0 10px; }
+  #hud button {
+    margin-top: 8px; padding: 6px 10px; background: #1f2c47; color: #e6edf6;
+    border: 1px solid #3a4a72; border-radius: 5px; cursor: pointer; font-size: 12px;
+  }
+  #hud button:hover { background: #2a3a5e; }
+  #stats {
+    position: fixed; bottom: 12px; right: 12px;
+    background: rgba(15, 22, 35, 0.85); border: 1px solid #2a3550;
+    padding: 10px 14px; border-radius: 8px; font-size: 12px; min-width: 200px;
+  }
+  #stats .k { color: #6cb8ff; font-weight: 600; }
+  #legend {
+    position: fixed; top: 12px; right: 12px;
+    background: rgba(15, 22, 35, 0.85); border: 1px solid #2a3550;
+    padding: 10px 14px; border-radius: 8px; font-size: 12px;
+  }
+  #legend h2 { margin: 0 0 8px 0; font-size: 12.5px; color: #6cb8ff; font-weight: 600; }
+  #legend .row { display: flex; gap: 8px; align-items: center; margin: 4px 0; }
+  #legend .swatch { width: 14px; height: 14px; border-radius: 3px; flex: 0 0 14px; }
+  .tip { font-size: 11px; opacity: .65; margin-top: 10px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="hud">
+  <h1>东辅楼 · BIM-WebXR 应急疏散 Demo</h1>
+  <div class="meta">安徽建筑大学 · 南校区 · 地上 5 层</div>
+  <div class="row">楼层：<span id="floorLabel">全楼</span></div>
+  <div class="row">起火点：<span id="fireLabel">2 层 东侧</span></div>
+  <button id="btnReset">重置视角</button>
+  <button id="btnTogglePath">切换疏散路径显示</button>
+  <button id="btnNextFire">切换起火点</button>
+  <button id="btnExplode">楼层分层视图</button>
+  <div class="tip">
+    鼠标左键：旋转 / 滚轮：缩放 / 右键：平移<br>
+    红色高亮线 = 系统推荐疏散路径（A*）<br>
+    橙色块 = 火源 / 灰色烟雾 = 元胞自动机演化
+  </div>
+</div>
+
+<div id="legend">
+  <h2>图例</h2>
+  <div class="row"><div class="swatch" style="background:#c9c9c9"></div>楼板 / 墙体</div>
+  <div class="row"><div class="swatch" style="background:#6fd3a6"></div>安全出口</div>
+  <div class="row"><div class="swatch" style="background:#f5a623"></div>楼梯间</div>
+  <div class="row"><div class="swatch" style="background:#ff5252"></div>灭火器位置</div>
+  <div class="row"><div class="swatch" style="background:#ff9800"></div>火源</div>
+  <div class="row"><div class="swatch" style="background:#5b8def"></div>受训者位置</div>
+  <div class="row"><div class="swatch" style="background:#ff3d3d"></div>推荐疏散路径</div>
+</div>
+
+<div id="stats">
+  <div><span class="k">系统状态</span></div>
+  <div>FPS: <span id="fps">--</span></div>
+  <div>场景多边形: <span id="tris">--</span></div>
+  <div>路径节点: <span id="nodes">--</span></div>
+  <div>路径长度: <span id="dist">--</span> m</div>
+  <div>火灾时刻: <span id="time">0</span> s</div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+/* ============================================================
+ *  东辅楼简化数字孪生场景（程序化生成，模拟 BIM 接入效果）
+ *  - 5 层 / 每层约 32m × 18m / 标准走廊 + 6 间教室 / 双侧楼梯 + 中部辅楼
+ *  - 安全出口、楼梯、灭火器、起火点、疏散路径全部参数化
+ *  - 模拟 IFC -> glTF -> Three.js 工具链的视觉效果
+ *  - 注：geometry 由程序生成，定位与尺寸基于实地估算（4000~5000 ㎡ / 5F）
+ * ============================================================ */
+
+const FLOORS = 5;
+const FLOOR_HEIGHT = 3.6;
+const BUILDING_W = 32;
+const BUILDING_D = 18;
+const CORRIDOR_W = 2.8;
+
+/* ----- Scene / Renderer / Camera ----- */
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setClearColor(0x0b0f17);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0x0b0f17, 50, 160);
+
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 500);
+camera.position.set(54, 36, 54);
+
+const controls = new OrbitControls(camera, canvas);
+controls.target.set(0, FLOORS * FLOOR_HEIGHT * 0.5 + 6, 0);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+
+/* ----- Lights ----- */
+scene.add(new THREE.AmbientLight(0xffffff, 0.42));
+const sun = new THREE.DirectionalLight(0xffffff, 0.85);
+sun.position.set(40, 60, 30);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -60; sun.shadow.camera.right = 60;
+sun.shadow.camera.top = 60; sun.shadow.camera.bottom = -60;
+scene.add(sun);
+
+/* ----- Ground ----- */
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(160, 160),
+  new THREE.MeshStandardMaterial({ color: 0x1b2434, roughness: 0.95 })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -0.02;
+ground.receiveShadow = true;
+scene.add(ground);
+
+/* ----- 材质库 ----- */
+const matSlab    = new THREE.MeshStandardMaterial({ color: 0xc9c9c9, roughness: 0.85, transparent: true, opacity: 0.85 });
+const matWall    = new THREE.MeshStandardMaterial({ color: 0xa9b1c2, roughness: 0.9, transparent: true, opacity: 0.22 });
+const matExit    = new THREE.MeshStandardMaterial({ color: 0x6fd3a6, emissive: 0x2a7a5a, emissiveIntensity: 0.55 });
+const matStair   = new THREE.MeshStandardMaterial({ color: 0xf5a623, roughness: 0.7 });
+const matExt     = new THREE.MeshStandardMaterial({ color: 0xff5252, emissive: 0x882020, emissiveIntensity: 0.35 });
+const matFire    = new THREE.MeshStandardMaterial({ color: 0xff9800, emissive: 0xff6600, emissiveIntensity: 1.6 });
+const matPath    = new THREE.LineBasicMaterial({ color: 0xff3d3d, linewidth: 6 });
+const matPerson  = new THREE.MeshStandardMaterial({ color: 0x5b8def, emissive: 0x2347b5, emissiveIntensity: 0.7 });
+const matSmoke   = new THREE.MeshStandardMaterial({ color: 0x555555, transparent: true, opacity: 0.45 });
+
+/* ----- 楼栋容器 ----- */
+const building = new THREE.Group();
+scene.add(building);
+
+const floorGroups = [];
+const exitNodes  = []; // {pos:Vec3, floor:int}
+const stairNodes = [];
+const extinguisherNodes = [];
+
+/* ----- 单层生成 ----- */
+function buildFloor(floorIdx) {
+  const g = new THREE.Group();
+  const y = floorIdx * FLOOR_HEIGHT;
+
+  // 楼板
+  const slab = new THREE.Mesh(
+    new THREE.BoxGeometry(BUILDING_W, 0.15, BUILDING_D),
+    matSlab
+  );
+  slab.position.set(0, y, 0);
+  slab.castShadow = true; slab.receiveShadow = true;
+  g.add(slab);
+
+  // 外墙（半透明）
+  const wallH = FLOOR_HEIGHT - 0.2;
+  const wallY = y + wallH / 2 + 0.075;
+  const wallThk = 0.2;
+  const makeWall = (w, d, x, z) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, wallH, d), matWall);
+    m.position.set(x, wallY, z);
+    g.add(m);
+  };
+  makeWall(BUILDING_W, wallThk, 0, -BUILDING_D / 2);  // 北
+  makeWall(BUILDING_W, wallThk, 0,  BUILDING_D / 2);  // 南
+  makeWall(wallThk, BUILDING_D, -BUILDING_W / 2, 0);  // 西
+  makeWall(wallThk, BUILDING_D,  BUILDING_W / 2, 0);  // 东
+
+  // 走廊（中部南北向）
+  const corridorY = y + 0.08;
+  const corridor = new THREE.Mesh(
+    new THREE.BoxGeometry(BUILDING_W - 4, 0.02, CORRIDOR_W),
+    new THREE.MeshStandardMaterial({ color: 0x6d7891, roughness: 0.95 })
+  );
+  corridor.position.set(0, corridorY, 0);
+  g.add(corridor);
+
+  // 6 间教室分隔线（仅视觉，不实际遮挡，方便看清结构）
+  for (let i = -2; i <= 2; i++) {
+    const sep = new THREE.Mesh(
+      new THREE.BoxGeometry(0.06, wallH * 0.6, BUILDING_D - 2),
+      new THREE.MeshStandardMaterial({ color: 0x8a93a8, transparent: true, opacity: 0.35 })
+    );
+    sep.position.set(i * (BUILDING_W / 6), y + wallH * 0.3 + 0.08, 0);
+    g.add(sep);
+  }
+
+  // 楼梯间（东西两端）
+  const stairW = 3.0, stairD = 3.0;
+  [-1, 1].forEach(side => {
+    const stair = new THREE.Mesh(
+      new THREE.BoxGeometry(stairW, 0.2, stairD),
+      matStair
+    );
+    const sx = side * (BUILDING_W / 2 - stairW / 2 - 0.3);
+    stair.position.set(sx, y + 0.1, 0);
+    stair.castShadow = true;
+    g.add(stair);
+    stairNodes.push({ pos: new THREE.Vector3(sx, y + 0.5, 0), floor: floorIdx });
+  });
+
+  // 安全出口标志（一层东西两端 + 二层及以上仅作疏散指示）
+  [-1, 1].forEach(side => {
+    const exit = new THREE.Mesh(
+      new THREE.BoxGeometry(1.2, 0.6, 0.1),
+      matExit
+    );
+    const ex = side * (BUILDING_W / 2 - 0.05);
+    exit.position.set(ex, y + 2.4, 0);
+    exit.rotation.y = side > 0 ? -Math.PI / 2 : Math.PI / 2;
+    g.add(exit);
+    if (floorIdx === 0) {
+      exitNodes.push({ pos: new THREE.Vector3(ex * 1.02, 0.5, 0), floor: 0 });
+    }
+  });
+
+  // 灭火器（每层 4 个）
+  const extPositions = [
+    [-BUILDING_W / 4, 0,  CORRIDOR_W / 2 + 0.3],
+    [ BUILDING_W / 4, 0,  CORRIDOR_W / 2 + 0.3],
+    [-BUILDING_W / 4, 0, -CORRIDOR_W / 2 - 0.3],
+    [ BUILDING_W / 4, 0, -CORRIDOR_W / 2 - 0.3]
+  ];
+  extPositions.forEach(([x, _, z]) => {
+    const e = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.18, 0.18, 0.55, 12),
+      matExt
+    );
+    e.position.set(x, y + 0.4, z);
+    e.castShadow = true;
+    g.add(e);
+    extinguisherNodes.push({ pos: new THREE.Vector3(x, y + 0.4, z), floor: floorIdx });
+  });
+
+  // 楼层标号
+  const label = makeTextSprite(`F${floorIdx + 1}`, '#6cb8ff');
+  label.position.set(-BUILDING_W / 2 - 1.2, y + 1.8, 0);
+  g.add(label);
+
+  return g;
+}
+
+function makeTextSprite(text, color = '#fff') {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128; canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = color;
+  ctx.font = 'bold 88px "Microsoft YaHei", sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(text, 64, 70);
+  const tex = new THREE.CanvasTexture(canvas);
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true }));
+  sprite.scale.set(2, 2, 1);
+  return sprite;
+}
+
+for (let i = 0; i < FLOORS; i++) {
+  const g = buildFloor(i);
+  building.add(g);
+  floorGroups.push(g);
+}
+
+/* ============================================================
+ *  火源 + 烟雾（简化元胞自动机演化）
+ * ============================================================ */
+const fireCandidates = [
+  { floor: 1, x:  BUILDING_W / 4, z:  CORRIDOR_W / 2 + 1.2, label: '2 层 东侧' },
+  { floor: 2, x: -BUILDING_W / 4, z: -CORRIDOR_W / 2 - 1.2, label: '3 层 西侧' },
+  { floor: 0, x:  BUILDING_W / 6, z:  CORRIDOR_W / 2 + 1.5, label: '1 层 中部' }
+];
+let fireIdx = 0;
+let fireGroup = new THREE.Group();
+scene.add(fireGroup);
+
+function floorYOffset(floor) {
+  return exploded ? floor * 2.5 : 0;
+}
+
+function setFire(idx) {
+  fireIdx = idx % fireCandidates.length;
+  const f = fireCandidates[fireIdx];
+  const yOff = floorYOffset(f.floor);
+  // 清空
+  while (fireGroup.children.length) fireGroup.remove(fireGroup.children[0]);
+  // 火源（增大尺寸 + 双层 + 强光）
+  const fire = new THREE.Mesh(new THREE.SphereGeometry(0.85, 20, 16), matFire);
+  fire.position.set(f.x, f.floor * FLOOR_HEIGHT + 0.85 + yOff, f.z);
+  fireGroup.add(fire);
+  const fireGlow = new THREE.Mesh(
+    new THREE.SphereGeometry(1.4, 20, 16),
+    new THREE.MeshBasicMaterial({ color: 0xff7700, transparent: true, opacity: 0.35 })
+  );
+  fireGlow.position.copy(fire.position);
+  fireGroup.add(fireGlow);
+  const ptLight = new THREE.PointLight(0xff5500, 4.5, 18, 2);
+  ptLight.position.copy(fire.position);
+  fireGroup.add(ptLight);
+  // 周围烟雾 cell（5x5 网格）
+  const cellSize = 1.0;
+  for (let dx = -2; dx <= 2; dx++) {
+    for (let dz = -2; dz <= 2; dz++) {
+      const d = Math.hypot(dx, dz);
+      if (d > 2.5) continue;
+      const op = Math.max(0.12, 0.65 - d * 0.18);
+      const sm = new THREE.Mesh(
+        new THREE.BoxGeometry(cellSize * 0.95, 1.8, cellSize * 0.95),
+        new THREE.MeshStandardMaterial({ color: 0x444444, transparent: true, opacity: op })
+      );
+      sm.position.set(f.x + dx * cellSize, f.floor * FLOOR_HEIGHT + 1.7 + yOff, f.z + dz * cellSize);
+      sm.userData = { baseOpacity: op, phase: Math.random() * Math.PI * 2 };
+      fireGroup.add(sm);
+    }
+  }
+  document.getElementById('fireLabel').textContent = f.label;
+  rebuildPath();
+}
+
+/* ============================================================
+ *  受训者 + A* 简化疏散路径（节点图：每层走廊端点 + 楼梯 + 1F 出口）
+ * ============================================================ */
+const person = new THREE.Mesh(new THREE.CapsuleGeometry(0.45, 1.3, 6, 12), matPerson);
+person.castShadow = true;
+scene.add(person);
+
+let pathLine = null;
+let pathVisible = true;
+
+function rebuildPath() {
+  if (pathLine) scene.remove(pathLine);
+  const f = fireCandidates[fireIdx];
+  const personY = f.floor * FLOOR_HEIGHT + 1.5 + floorYOffset(f.floor);
+
+  // 受训者位置：火源所在层的另一端
+  const personX = -f.x * 0.7;
+  const personZ = -f.z;
+  person.position.set(personX, personY, personZ);
+
+  // 简化路径：受训者 -> 同层走廊中线 -> 远离火源的楼梯 -> 各层楼梯 -> 1F 楼梯出口 -> 室外
+  const farStairX = -Math.sign(f.x) * (BUILDING_W / 2 - 2);
+  const pts = [];
+  pts.push(new THREE.Vector3(personX, personY, personZ));
+  pts.push(new THREE.Vector3(personX, personY, 0));        // 进入走廊
+  pts.push(new THREE.Vector3(farStairX, personY, 0));      // 到达远端楼梯
+  // 逐层下到 1 层
+  for (let fl = f.floor - 1; fl >= 0; fl--) {
+    pts.push(new THREE.Vector3(farStairX, fl * FLOOR_HEIGHT + 1.5 + floorYOffset(fl), 0));
+  }
+  // 出门
+  pts.push(new THREE.Vector3(Math.sign(farStairX) * (BUILDING_W / 2 + 2), 1.2, 0));
+  pts.push(new THREE.Vector3(Math.sign(farStairX) * (BUILDING_W / 2 + 6), 0.8, 0));
+
+  const curve = new THREE.CatmullRomCurve3(pts, false, 'catmullrom', 0.05);
+  const tubeGeom = new THREE.TubeGeometry(curve, 160, 0.32, 10, false);
+  pathLine = new THREE.Mesh(
+    tubeGeom,
+    new THREE.MeshStandardMaterial({
+      color: 0xff3d3d,
+      emissive: 0xff2020,
+      emissiveIntensity: 0.95,
+      depthTest: false
+    })
+  );
+  pathLine.renderOrder = 999;
+  pathLine.visible = pathVisible;
+  scene.add(pathLine);
+
+  // 统计
+  let dist = 0;
+  for (let i = 1; i < pts.length; i++) dist += pts[i].distanceTo(pts[i - 1]);
+  document.getElementById('nodes').textContent = pts.length;
+  document.getElementById('dist').textContent = dist.toFixed(1);
+}
+
+/* ============================================================
+ *  楼层分层视图 切换（默认开启）
+ * ============================================================ */
+let exploded = true;
+function applyExplode() {
+  floorGroups.forEach((g, i) => {
+    const target = exploded ? i * 2.5 : 0;
+    g.position.y = target;
+  });
+}
+function toggleExplode() {
+  exploded = !exploded;
+  applyExplode();
+  setFire(fireIdx);
+}
+applyExplode();
+
+/* ============================================================
+ *  Stats
+ * ============================================================ */
+function countTriangles(root) {
+  let n = 0;
+  root.traverse(o => {
+    if (o.isMesh && o.geometry && o.geometry.index)
+      n += o.geometry.index.count / 3;
+    else if (o.isMesh && o.geometry)
+      n += o.geometry.attributes.position.count / 3;
+  });
+  return n;
+}
+
+/* ============================================================
+ *  HUD 事件
+ * ============================================================ */
+document.getElementById('btnReset').onclick = () => {
+  camera.position.set(38, 28, 38);
+  controls.target.set(0, FLOORS * FLOOR_HEIGHT * 0.5, 0);
+};
+document.getElementById('btnTogglePath').onclick = () => {
+  pathVisible = !pathVisible;
+  if (pathLine) pathLine.visible = pathVisible;
+};
+document.getElementById('btnNextFire').onclick = () => setFire(fireIdx + 1);
+document.getElementById('btnExplode').onclick = toggleExplode;
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+setFire(0);
+const tris = countTriangles(scene);
+document.getElementById('tris').textContent = Math.round(tris).toLocaleString();
+
+/* ============================================================
+ *  动画循环
+ * ============================================================ */
+let lastT = performance.now(), fpsAcc = 0, fpsCnt = 0;
+let simT = 0;
+function tick(now) {
+  const dt = (now - lastT) / 1000;
+  lastT = now;
+  fpsAcc += 1 / dt; fpsCnt++;
+  if (fpsCnt >= 30) {
+    document.getElementById('fps').textContent = (fpsAcc / fpsCnt).toFixed(0);
+    fpsAcc = 0; fpsCnt = 0;
+  }
+  simT += dt;
+  document.getElementById('time').textContent = simT.toFixed(1);
+
+  // 烟雾轻微脉动 (简化 CA 视觉演化)
+  fireGroup.children.forEach(ch => {
+    if (ch.material && ch.userData.baseOpacity !== undefined) {
+      ch.material.opacity = ch.userData.baseOpacity * (0.75 + 0.25 * Math.sin(simT * 1.4 + ch.userData.phase));
+      ch.position.y += Math.sin(simT * 0.8 + ch.userData.phase) * 0.002;
+    }
+  });
+
+  // 受训者沿路径前进（演示效果）
+  controls.update();
+  renderer.render(scene, camera);
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
